@@ -1,5 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
-import { Bot, MapPin, Home as HomeIcon, Ruler, Settings, Lock, Sparkles, Loader2, FileText, Download, CheckCircle2, ChevronDown, AlertTriangle, Share2, X, Send, MessageCircle, Users, MessageSquare, PlusCircle, Trash2, Info, Zap, Copy } from 'lucide-react'
+import { Bot, MapPin, Home as HomeIcon, Ruler, Settings, Lock, Sparkles, Loader2, FileText, Download, CheckCircle2, ChevronDown, AlertTriangle, Share2, X, Send, MessageCircle, Users, PlusCircle, Trash2, Info, Zap, Copy } from 'lucide-react'
 import React, { useState, useEffect } from 'react'
 
 export const Route = createFileRoute('/estimator')({
@@ -107,12 +107,28 @@ function EstimatorPage() {
     }
   }, [useMyPrices])
 
-  // === СИНХРОНИЗАЦИЯ ЛИМИТОВ С СЕРВЕРОМ ===
+  // === СИНХРОНИЗАЦИЯ ЛИМИТОВ С РЕАЛЬНЫМ СЕРВЕРОМ ЯНДЕКСА ===
   useEffect(() => {
     if (tariff === 'master' && userEmail) {
-      // ЛОКАЛЬНАЯ ЗАГЛУШКА: Временно отключаем запрос к Яндексу для теста
-      // Устанавливаем 0 использованных смет при загрузке страницы
-      setEstimatesUsed(0);
+      const fetchLimits = async () => {
+        try {
+          const response = await fetch('https://functions.yandexcloud.net/d4ea349ivafiequjv2fi', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'get_limits', email: userEmail })
+          });
+          
+          if (response.ok) {
+            const data = await response.json();
+            if (data.estimatesUsed !== undefined) {
+              setEstimatesUsed(data.estimatesUsed);
+            }
+          }
+        } catch (error) {
+          console.error('Ошибка загрузки лимитов из YDB:', error);
+        }
+      };
+      fetchLimits();
     }
   }, [tariff, userEmail]);
 
@@ -139,26 +155,27 @@ function EstimatorPage() {
     setApiError(null)
 
     try {
-      // === ЛОКАЛЬНАЯ ЗАГЛУШКА (МОК-СЕРВЕР) ===
-      // Имитируем задержку нейросети на 1.5 секунды для реалистичности
-      await new Promise(resolve => setTimeout(resolve, 1500));
+      // === БОЕВОЙ ЗАПРОС К ЯНДЕКСУ ===
+      const response = await fetch('https://functions.yandexcloud.net/d4ea349ivafiequjv2fi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ 
+          action: 'generate',
+          prompt: description, 
+          area: area, 
+          roomType: roomType,
+          email: userEmail 
+        })
+      });
 
-      // Имитируем успешный ответ: прибавляем +1 к использованным сметам
-      const data = { newEstimatesUsed: estimatesUsed + 1 };
+      if (!response.ok) {
+        if (response.status === 403) throw new Error('Лимит генераций исчерпан. Обновите тариф.');
+        throw new Error('Сервер нейросети недоступен (ошибка Яндекса)');
+      }
       
-      // Имитируем готовую смету от YandexGPT
-      const aiResult = {
-        cable3x25: 60, cable3x15: 20, rcdQty: 1, breaker16AQty: 3, breaker10AQty: 2,
-        additionalMaterials: [
-          { title: "Гофра ПВХ 20мм (м)", qty: 60, price: 25 },
-          { title: "Подрозетники по бетону (шт)", qty: 15, price: 40 }
-        ],
-        cableRouting: 60, pointsInstall: 15, shieldAssembly: 24,
-        additionalWorks: [
-          { title: "Штробление (бетон)", qty: 20, price: 300 }
-        ]
-      };
-      // === КОНЕЦ ЗАГЛУШКИ ===
+      const data = await response.json();
+      const cleanJsonString = data.result.split('```json').join('').split('```').join('').trim();
+      const aiResult = JSON.parse(cleanJsonString);
 
       setEstimatedData({ 
         cable3x25: aiResult.cable3x25 || 0, 
@@ -168,7 +185,9 @@ function EstimatorPage() {
         breaker10AQty: aiResult.breaker10AQty || 0 
       });
 
-      const finalMaterials = aiResult.additionalMaterials.map((item: any, i: number) => ({ id: 'am'+i, title: item.title, qty: item.qty, price: item.price || 0 }));
+      const finalMaterials = (aiResult.additionalMaterials && Array.isArray(aiResult.additionalMaterials)) 
+        ? aiResult.additionalMaterials.map((item: any, i: number) => ({ id: 'am'+i, title: item.title, qty: item.qty, price: item.price || 0 }))
+        : [];
       setCustomMaterials(finalMaterials);
 
       setEstimatedWorks({
@@ -177,18 +196,24 @@ function EstimatorPage() {
         shieldAssembly: aiResult.shieldAssembly || 0
       });
 
-      const finalWorks = aiResult.additionalWorks.map((item: any, i: number) => ({ id: 'aw'+i, title: item.title, qty: item.qty, price: item.price || 0 }));
+      const finalWorks = (aiResult.additionalWorks && Array.isArray(aiResult.additionalWorks)) 
+        ? aiResult.additionalWorks.map((item: any, i: number) => ({ id: 'aw'+i, title: item.title, qty: item.qty, price: item.price || 0 }))
+        : [];
       setCustomWorks(finalWorks);
       
       setShowResult(true);
 
-      // ОБНОВЛЕНИЕ СЧЕТЧИКА ПОСЛЕ УСПЕШНОЙ ГЕНЕРАЦИИ
+      // ОБНОВЛЕНИЕ СЧЕТЧИКА ПОСЛЕ УСПЕШНОЙ ГЕНЕРАЦИИ В БД
       if (tariff === 'master') {
-        setEstimatesUsed(data.newEstimatesUsed);
+        if (data.newEstimatesUsed !== undefined) {
+          setEstimatesUsed(data.newEstimatesUsed);
+        } else {
+          setEstimatesUsed(prev => prev + 1);
+        }
       }
 
     } catch (error: any) {
-      setApiError(error.message || 'Не удалось сгенерировать смету.');
+      setApiError(error.message || 'Не удалось сгенерировать смету. Убедитесь, что текст запроса понятен.');
     } finally {
       setIsGenerating(false);
     }
@@ -231,7 +256,6 @@ function EstimatorPage() {
     return text
   }
 
-  // Всегда открываем наше окно с мессенджерами вместо системного окна Windows
   const handleShare = () => {
     setShowShareModal(true)
   }
@@ -271,7 +295,6 @@ function EstimatorPage() {
         `}
       </style>
 
-      {/* ПАНЕЛЬ ТЕСТИРОВАНИЯ ТАРИФОВ */}
       <div className="mb-8 p-4 bg-muted/30 border-2 border-border rounded-2xl flex flex-wrap items-center gap-4 print:hidden">
         <span className="text-xs font-black text-muted-foreground uppercase tracking-widest w-full sm:w-auto mb-1 sm:mb-0 text-center sm:text-left flex items-center justify-center sm:justify-start gap-2">
           <Settings className="w-4 h-4" /> Тест тарифов:
